@@ -8,93 +8,30 @@ import os
 import re
 import textwrap
 from typing import List, Dict, Any, Optional
+from PIL import Image, ImageDraw, ImageFont
 from gtts import gTTS
 from mutagen.mp3 import MP3
 from mutagen import MutagenError
 import requests
 from io import BytesIO
 import base64
-import math
-import random
-from PIL import Image, ImageDraw, ImageFont, ImageFilter
-from PIL import ImageColor
+
 from sentence_transformers import SentenceTransformer
 import chromadb
 from chromadb.utils import embedding_functions
 
 
 
+
+# =========================
+# 🔐 Persistent Gemini API Key Setup
+# =========================
 from pathlib import Path
 from dotenv import load_dotenv, set_key
 
+# Path to your local .env file (auto-created if missing)
 ENV_PATH = Path(".env")
 load_dotenv(dotenv_path=ENV_PATH)
-
-
-
-
-def draw_handdrawn_line(draw, start, end, color=(0,0,0), width=4):
-    """Create a wiggly hand-drawn style line."""
-    x1, y1 = start
-    x2, y2 = end
-    points = []
-    steps = 12
-    for i in range(steps+1):
-        t = i/steps
-        x = x1 + (x2 - x1) * t
-        y = y1 + (y2 - y1) * t
-        # wiggle effect
-        x += random.randint(-3, 3)
-        y += random.randint(-3, 3)
-        points.append((x, y))
-    draw.line(points, fill=color, width=width)
-
-def whiteboard_sketch_from_text(bullets, size=(800,500)):
-    """
-    Generate a whiteboard-style simple sketch when no image is available.
-    """
-    W, H = size
-    img = Image.new("RGB", (W, H), "white")
-    draw = ImageDraw.Draw(img)
-
-    # Draw border (hand-drawn)
-    draw_handdrawn_line(draw, (10,10), (W-10,10))
-    draw_handdrawn_line(draw, (W-10,10), (W-10,H-10))
-    draw_handdrawn_line(draw, (W-10,H-10), (10,H-10))
-    draw_handdrawn_line(draw, (10,H-10), (10,10))
-
-    # Choose font
-    font = ImageFont.load_default()
-
-    # Draw bullet concepts as boxes + arrows
-    y = 40
-    for bp in bullets[:4]:
-        text = bp[:40] + "..." if len(bp) > 40 else bp
-
-        # Draw box
-        x1, x2 = 40, W-60
-        h_box = 60
-        draw_handdrawn_line(draw, (x1,y), (x2,y))
-        draw_handdrawn_line(draw, (x2,y), (x2,y+h_box))
-        draw_handdrawn_line(draw, (x2,y+h_box), (x1,y+h_box))
-        draw_handdrawn_line(draw, (x1,y+h_box), (x1,y))
-
-        # text inside
-        draw.text((x1+15, y+15), text, fill=(0,0,0), font=font)
-
-        # draw arrow to next box
-        if y + 140 < H:
-            draw_handdrawn_line(draw, (W//2, y+h_box), (W//2, y+h_box+40))
-            # arrow head
-            draw.line([(W//2 - 8, y+h_box+30), (W//2, y+h_box+40), (W//2 + 8, y+h_box+30)], fill=(0,0,0), width=3)
-
-        y += 140
-
-    return img
-
-
-
-
 
 def get_saved_key() -> str:
     """Load saved Gemini key from .env if available"""
@@ -105,15 +42,17 @@ def save_key(key: str):
     if key:
         set_key(ENV_PATH, "GEMINI_API_KEY", key)
 
-
+# =========================
+# Page & Global Settings
+# =========================
 st.set_page_config(
     page_title="AI Hinglish Video Lecture Generator",
     page_icon="🎬",
     layout="wide"
 )
 
-
-DEFAULT_FONTS = ["DejaVuSans.ttf", "Arial.ttf", "arial.ttf"]  
+# -------- Fonts & Palettes --------
+DEFAULT_FONTS = ["DejaVuSans.ttf", "Arial.ttf", "arial.ttf"]  # cross-OS friendly
 
 def _load_font(candidates, size):
     for name in candidates:
@@ -135,7 +74,7 @@ COLOR_PALETTES = [
     {'name': 'I. Soft & Purple',   'bg': '#F8F9FA', 'text': '#343A40', 'title': '#6F42C1'},
     {'name': 'J. Rich Plum',       'bg': '#241B2F', 'text': '#D1C4E9', 'title': '#90CAF9'},
 ]
-DEFAULT_PALETTE_INDEX = 0
+DEFAULT_PALETTE_INDEX = 0  # default theme
 
 def check_ffmpeg():
     try:
@@ -146,27 +85,34 @@ def check_ffmpeg():
 
 FFMPEG_AVAILABLE = check_ffmpeg()
 
-
+# =========================
+# Session State
+# =========================
 ss = st.session_state
 ss.setdefault('slides', [])
 ss.setdefault('audio', [])
 ss.setdefault('video_path', None)
-ss.setdefault('gemini_model_name', 'gemini-2.5-flash')  
+ss.setdefault('gemini_model_name', 'gemini-2.5-flash')  # <-- set default model
 ss.setdefault('palette_index', DEFAULT_PALETTE_INDEX)
 
 
-
+# =========================
+# Vector DB + Embeddings (for Chatbot)
+# =========================
 if 'chroma_client' not in ss:
     ss.chroma_client = chromadb.Client()
 
 if 'collection' not in ss:
-    ss.collection = None  
+    ss.collection = None  # will be created after PDF upload
 
+# Load embedding model once
 if 'embed_model' not in ss:
     ss.embed_model = SentenceTransformer('all-MiniLM-L6-v2')
 
 
-
+# =========================
+# Utilities
+# =========================
 def cleanup(paths: List[str]):
     for p in paths:
         try:
@@ -190,7 +136,7 @@ def extract_text_from_pdf(pdf_bytes: bytes) -> str:
 def store_pdf_text_in_db(pdf_text: str, pdf_name: str):
     from textwrap import wrap
     import re
-    safe_name = re.sub(r'[^a-zA-Z0-9.-]', '', pdf_name.lower())
+    safe_name = re.sub(r'[^a-zA-Z0-9._-]', '_', pdf_name.lower())
     safe_name = re.sub(r'^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$', '', safe_name)
     if len(safe_name) < 3:
         safe_name = "defaultpdf"
@@ -214,7 +160,7 @@ def store_pdf_text_in_db(pdf_text: str, pdf_name: str):
 
 def answer_question_with_context(question: str, gemini_key: str) -> str:
     if ss.collection is None:
-        return "⚠ No document context found. Please upload a PDF first."
+        return "⚠️ No document context found. Please upload a PDF first."
     query_emb = ss.embed_model.encode(question).tolist()
     results = ss.collection.query(query_embeddings=[query_emb], n_results=3)
     context = " ".join(results['documents'][0]) if results['documents'] else ""
@@ -250,26 +196,27 @@ def safe_json_from_llm(text: str) -> Dict[str, Any]:
     import re, json
 
     candidate = text.strip()
-    
-    fence = re.search(r"json\s*(.*?)\s*", candidate, re.DOTALL | re.IGNORECASE)
+    # Extract JSON block
+    fence = re.search(r"```json\s*(.*?)\s*```", candidate, re.DOTALL | re.IGNORECASE)
     if fence:
         candidate = fence.group(1).strip()
 
-    
-    candidate = re.sub(r",\s*([\]}])", r"\1", candidate)  
-    candidate = re.sub(r"(\w)" r"(\s*[\]}])", r"\1\2", candidate)  
+    # Clean up common issues
+    candidate = re.sub(r",\s*([\]}])", r"\1", candidate)  # trailing commas
+    candidate = re.sub(r"(\w)" r"(\s*[\]}])", r"\1\2", candidate)  # spacing issues
 
-
+    # If model wrapped with commentary, carve out first JSON block
     if not candidate.strip().startswith("{"):
         start = candidate.find("{")
         end = candidate.rfind("}")
         if start != -1 and end != -1:
             candidate = candidate[start:end + 1]
 
+    # --- attempt standard load first ---
     try:
         return json.loads(candidate)
     except json.JSONDecodeError:
-
+        # Try fixing common missing commas (e.g., between "}" and "{")
         candidate = re.sub(r'"\s*"', '", "', candidate)
         candidate = re.sub(r'}\s*{', '}, {', candidate)
         candidate = re.sub(r'\]\s*\[', '], [', candidate)
@@ -277,7 +224,7 @@ def safe_json_from_llm(text: str) -> Dict[str, Any]:
             return json.loads(candidate)
         except Exception:
             # Last resort — return empty
-            st.error("⚠ JSON parse failed — Gemini output malformed. Try regenerating.")
+            st.error("⚠️ JSON parse failed — Gemini output malformed. Try regenerating.")
             st.text_area("Raw Gemini Output", text, height=200)
             return {"slides": []}
 
@@ -596,180 +543,72 @@ def best_image_bytes_for_slide(slide: Dict[str, Any]) -> Optional[bytes]:
     return None
 
 
-
-
-def generate_slide_image(slide, palette, gemini_key=None, size=(1920,1080), for_preview=False):
+# ---------- Slide image compose ----------
+def generate_slide_image(slide: Dict[str, Any], palette: Dict[str, str], gemini_key: Optional[str], size=(1920,1080), for_preview: bool = False):
     """
-    Enhanced Canva-like slide renderer with random templates, gradients, and overlays.
+    Preview: no script box; no prompt text; only title/bullets and image if available.
+    Final: same visual rules (no prompt text). If no image -> no right panel drawn.
     """
-    W, H = size
     img = Image.new('RGB', size, color=palette['bg'])
-    draw = ImageDraw.Draw(img)
+    d = ImageDraw.Draw(img)
 
-    # Gradient background
-    grad = Image.new('RGB', (1, H), color=0)
-    for y in range(H):
-        r1, g1, b1 = ImageColor.getrgb(palette['bg'])
-        r2, g2, b2 = ImageColor.getrgb(palette['title'])
-        ratio = y / H
-        grad.putpixel((0, y), (int(r1*(1-ratio)+r2*ratio),
-                               int(g1*(1-ratio)+g2*ratio),
-                               int(b1*(1-ratio)+b2*ratio)))
-    grad = grad.resize((W, H))
-    img = Image.blend(img, grad, alpha=0.3)
-    draw = ImageDraw.Draw(img)
+    title_font = _load_font(DEFAULT_FONTS, 64)
+    text_font = _load_font(DEFAULT_FONTS, 40)
+    script_font = _load_font(DEFAULT_FONTS, 30)
+    small_font = _load_font(DEFAULT_FONTS, 24)
 
-    title_font = _load_font(DEFAULT_FONTS, 72)
-    text_font = _load_font(DEFAULT_FONTS, 44)
-    small_font = _load_font(DEFAULT_FONTS, 30)
+    W, H = size
+    margin = 80
+    col_left = margin
+    col_right = int(W*0.68)
+    right_w = W - col_right - margin
+    right_h = int(H*0.62)
+    right_xy = (col_right, 150)
 
-    layout_style = random.choice(["left-img", "right-img", "centered", "split"])
+    # Title
+    d.text((col_left, 60), slide.get('title',"Untitled"), fill=palette['title'], font=title_font)
 
-    # Title bar
-    bar_height = 140
-    draw.rectangle([(0, 0), (W, bar_height)], fill=palette['title'])
-    draw.text((80, 40), slide.get("title", "Untitled"), font=title_font, fill=palette['bg'])
+    # Bullets
+    y = 180
+    bullets = slide.get('bullet_points', [])
+    for bp in bullets:
+        lines = textwrap.wrap(bp, width=44)
+        d.text((col_left, y), "•", font=text_font, fill=palette['text'])
+        y_line = y
+        for ln in lines:
+            d.text((col_left+35, y_line), ln, font=text_font, fill=palette['text'])
+            hb = text_font.getbbox(ln); y_line += (hb[3]-hb[1]) + 4
+        y = y_line + 10
+        if y > H - 300:
+            break
 
-    # Image
-    # img_bytes = best_image_bytes_for_slide(slide)
-    # if img_bytes:
-    #     try:
-    #         im = Image.open(BytesIO(img_bytes)).convert("RGB")
-    #         im = im.resize((800, 500))
-    #         im = im.filter(ImageFilter.SMOOTH)
-    #     except:
-    #         im = None
-    # else:
-    #     im = None
-
-
-    img_bytes = best_image_bytes_for_slide(slide)
-
-    if img_bytes:
-        try:
-            im = Image.open(BytesIO(img_bytes)).convert("RGB")
-            im = im.resize((800, 500))
-            im = im.filter(ImageFilter.SMOOTH)
-        except:
-            im = None
-    else:
-        # Generate whiteboard sketch using bullet points
-        bullets = slide.get("bullet_points", [])
-        im = whiteboard_sketch_from_text(bullets, size=(800, 500))
-
-
-
-    # Layout positioning
-    if layout_style == "left-img" and im:
-        img_x = 80
-        img_y = 250
-        img.paste(im, (img_x, img_y))
-        text_x = 950
-        text_y = 250
-    elif layout_style == "right-img" and im:
-        img_x = 1000
-        img_y = 250
-        img.paste(im, (img_x, img_y))
-        text_x = 100
-        text_y = 250
-    elif layout_style == "centered" and im:
-        img_x = (W - im.width)//2
-        img_y = 300
-        img.paste(im, (img_x, img_y))
-        text_x = 200
-        text_y = 820
-    else:
-        text_x = 150
-        text_y = 250
-
-    # Bullet points
-    bullets = slide.get("bullet_points", [])
-    emoji_list = ["💡", "📘", "✅", "🌱", "⚙", "🔍", "🧠"]
-    for i, bp in enumerate(bullets):
-        emoji = emoji_list[i % len(emoji_list)]
-        wrapped = textwrap.wrap(bp, width=40)
-        draw.text((text_x, text_y), f"{emoji} {wrapped[0]}", fill=palette['text'], font=text_font)
-        text_y += 60
-        for extra in wrapped[1:]:
-            draw.text((text_x + 80, text_y), extra, fill=palette['text'], font=text_font)
-            text_y += 50
-        text_y += 20
-
-    # Hinglish script (small caption below)
+    # Hinglish script (hide in preview; show in final)
     if not for_preview:
-        desc = slide.get("hinglish_script", "")
-        draw.rectangle([(0, H-160), (W, H)], fill=(0,0,0,140))
-        draw.text((80, H-130), textwrap.fill(desc, 110), font=small_font, fill="#FFFFFF")
+        script_hdr_y = H - 230
+        d.text((col_left, script_hdr_y), "Hinglish Script:", font=script_font, fill=palette['title'])
+        draw_multiline(d, slide.get('hinglish_script',''), (col_left, script_hdr_y+36), script_font, palette['text'], max_width_chars=90, line_spacing=4)
+
+    # Right panel image: fetch (Wiki -> Gemini fallback)
+    thumb_bytes = best_image_bytes_for_slide(slide)
+
+    if thumb_bytes:
+        try:
+            im = Image.open(BytesIO(thumb_bytes)).convert("RGB")
+            im = im.resize((right_w, right_h))
+            img.paste(im, right_xy)
+            # small caption strip (optional; can be removed if you want absolute clean)
+            cap_h = 36
+            overlay = Image.new("RGBA", (right_w, cap_h), (0,0,0,120))
+            img.paste(overlay, (right_xy[0], right_xy[1] + right_h - cap_h), overlay)
+            d2 = ImageDraw.Draw(img)
+            d2.text((right_xy[0]+10, right_xy[1]+right_h-cap_h+8),
+                    "Auto-generated visual", font=small_font, fill="#FFFFFF")
+        except Exception:
+            # If paste fails, we just skip showing any image (no placeholders)
+            pass
+    # If no image -> do nothing (no box, no placeholder, no prompt)
 
     return img
-
-
-# ---------- Slide image compose ----------
-# def generate_slide_image(slide: Dict[str, Any], palette: Dict[str, str], gemini_key: Optional[str], size=(1920,1080), for_preview: bool = False):
-#     """
-#     Preview: no script box; no prompt text; only title/bullets and image if available.
-#     Final: same visual rules (no prompt text). If no image -> no right panel drawn.
-#     """
-#     img = Image.new('RGB', size, color=palette['bg'])
-#     d = ImageDraw.Draw(img)
-
-#     title_font = _load_font(DEFAULT_FONTS, 64)
-#     text_font = _load_font(DEFAULT_FONTS, 40)
-#     script_font = _load_font(DEFAULT_FONTS, 30)
-#     small_font = _load_font(DEFAULT_FONTS, 24)
-
-#     W, H = size
-#     margin = 80
-#     col_left = margin
-#     col_right = int(W*0.68)
-#     right_w = W - col_right - margin
-#     right_h = int(H*0.62)
-#     right_xy = (col_right, 150)
-
-#     # Title
-#     d.text((col_left, 60), slide.get('title',"Untitled"), fill=palette['title'], font=title_font)
-
-#     # Bullets
-#     y = 180
-#     bullets = slide.get('bullet_points', [])
-#     for bp in bullets:
-#         lines = textwrap.wrap(bp, width=44)
-#         d.text((col_left, y), "•", font=text_font, fill=palette['text'])
-#         y_line = y
-#         for ln in lines:
-#             d.text((col_left+35, y_line), ln, font=text_font, fill=palette['text'])
-#             hb = text_font.getbbox(ln); y_line += (hb[3]-hb[1]) + 4
-#         y = y_line + 10
-#         if y > H - 300:
-#             break
-
-#     # Hinglish script (hide in preview; show in final)
-#     if not for_preview:
-#         script_hdr_y = H - 230
-#         d.text((col_left, script_hdr_y), "Hinglish Script:", font=script_font, fill=palette['title'])
-#         draw_multiline(d, slide.get('hinglish_script',''), (col_left, script_hdr_y+36), script_font, palette['text'], max_width_chars=90, line_spacing=4)
-
-#     # Right panel image: fetch (Wiki -> Gemini fallback)
-#     thumb_bytes = best_image_bytes_for_slide(slide)
-
-#     if thumb_bytes:
-#         try:
-#             im = Image.open(BytesIO(thumb_bytes)).convert("RGB")
-#             im = im.resize((right_w, right_h))
-#             img.paste(im, right_xy)
-#             # small caption strip (optional; can be removed if you want absolute clean)
-#             cap_h = 36
-#             overlay = Image.new("RGBA", (right_w, cap_h), (0,0,0,120))
-#             img.paste(overlay, (right_xy[0], right_xy[1] + right_h - cap_h), overlay)
-#             d2 = ImageDraw.Draw(img)
-#             d2.text((right_xy[0]+10, right_xy[1]+right_h-cap_h+8),
-#                     "Auto-generated visual", font=small_font, fill="#FFFFFF")
-#         except Exception:
-#             # If paste fails, we just skip showing any image (no placeholders)
-#             pass
-#     # If no image -> do nothing (no box, no placeholder, no prompt)
-
-#     return img
 
 # ---------- FFmpeg helpers ----------
 def ffmpeg_concat_image_audio(img_path: str, audio_path: str, out_path: str):
@@ -848,27 +687,26 @@ def gemini_slides(api_key: str, model_name: str, text: str) -> List[Dict[str, An
     return cleaned
 
 
-def generate_quiz_from_pdf(text: str, gemini_key: str, num_questions: int = 5) -> List[Dict[str, str]]:
-    """
-    Use Gemini to auto-generate quiz questions (MCQs) from the uploaded PDF text.
-    """
+def generate_quiz_from_pdf(text: str, gemini_key: str, num_questions: int = 5):
     genai.configure(api_key=gemini_key)
-    model = genai.GenerativeModel(ss.gemini_model_name or "gemini-2.0-flash")
+    model = genai.GenerativeModel("models/gemini-2.5-flash")
 
     prompt = f"""
-You are an expert quiz maker.
-Create {num_questions} multiple-choice questions (MCQs) based on the following study material.
+Create {num_questions} **English-language** multiple-choice questions (MCQs) based on the following study material.
 
-Rules:
-- Each question should be conceptual, simple, and relevant to the given text.
-- Each question must have 4 options (A, B, C, D).
-- Clearly mark the correct option.
-- Return JSON only in this format:
+STRICT RULES:
+- Questions must be in **English only**
+- Options must be in **English only**
+- Do NOT use Hinglish / Roman Hindi
+- 4 options (A, B, C, D)
+- Mark correct answer as "A", "B", "C", or "D"
+- Return JSON ONLY in this exact format:
+
 {{
   "quiz": [
     {{
-      "question": "...",
-      "options": ["A) ...", "B) ...", "C) ...", "D) ..."],
+      "question": "Question?",
+      "options": ["A) Opt", "B) Opt", "C) Opt", "D) Opt"],
       "answer": "A"
     }}
   ]
@@ -881,13 +719,10 @@ Text:
     try:
         resp = model.generate_content(prompt)
         data = safe_json_from_llm(resp.text)
-        quiz = data.get("quiz", [])
-        return quiz
+        return data.get("quiz", [])
     except Exception as e:
-        st.error(f"⚠ Quiz generation failed: {e}")
+        st.error(f"Quiz generation error: {e}")
         return []
-
-
 
 def generate_flashcards_from_text(text: str, gemini_key: str, num_cards: int = 10):
     genai.configure(api_key=gemini_key)
@@ -924,10 +759,6 @@ Text:
     except Exception as e:
         st.error(f"Flashcard generation error: {e}")
         return []
-
-
-
-
 
 
 # =========================
@@ -992,13 +823,13 @@ def build_video(slides, audio_meta, palette_index: int, gemini_key: Optional[str
 # UI
 # =========================
 st.markdown(
-    "<h1 style='margin-bottom:0'>Talk To Teach</h1>"
-    "<p style='opacity:0.8;margin-top:6px'>Inline audio, inline video preview, auto visuals (Wiki→Gemini), speed control, and clean parsing.</p>",
+    "<h1 style='margin-bottom:0'> Talk To Teach</h1>"
+    "<p style='opacity:0.8;margin-top:6px'>Your research and thinking partner, grounded in the information you trust, built with the latest Gemini models.</p>",
     unsafe_allow_html=True
 )
 
 with st.sidebar:
-    st.header("Keys & Settings")
+    st.header(" Keys & Settings")
 
     # ✅ Persistent Gemini API Key (saved in .env)
     saved_key = get_saved_key()
@@ -1009,7 +840,7 @@ with st.sidebar:
     if entered_key and entered_key != ss.gemini_key:
         ss.gemini_key = entered_key
         save_key(entered_key)  # persist to .env file
-        st.success("Gemini API Key saved locally!")
+        st.success(" Gemini API Key saved locally!")
 
     gemini_key = ss.gemini_key  # use this everywhere below
 
@@ -1022,11 +853,11 @@ with st.sidebar:
     st.caption("Audio uses free gTTS (Hindi accent for Hinglish); FFmpeg needed for speed & video.")
 
     st.divider()
-    st.subheader("🎙 Voice")
+    st.subheader(" Voice")
     voice_speed = st.slider("Voice speed (0.5–2.0×)", min_value=0.5, max_value=2.0, value=1.1, step=0.05)
 
     st.divider()
-    st.subheader("Theme")
+    st.subheader(" Theme")
     names = [p['name'] for p in COLOR_PALETTES]
     ss.palette_index = st.selectbox(
         "Color Palette",
@@ -1036,7 +867,7 @@ with st.sidebar:
     )
 
     st.divider()
-    st.subheader("Environment")
+    st.subheader(" Environment")
     if FFMPEG_AVAILABLE:
         st.success("FFmpeg detected")
     else:
@@ -1045,19 +876,19 @@ with st.sidebar:
 
 colA, colB = st.columns([2,1])
 with colA:
-    st.subheader("Upload PDF")
+    st.subheader(" Upload PDF")
     up = st.file_uploader("Choose a PDF", type=["pdf"])
-    generate_btn = st.button("🚀 Generate Slides & Audio", type="primary", use_container_width=True)
+    generate_btn = st.button(" Generate Slides & Audio", type="primary", use_container_width=True)
 
 with colB:
-    st.subheader("Status")
+    st.subheader(" Status")
     if ss.slides:
         st.success(f"{len(ss.slides)} slides ready")
     if ss.video_path and os.path.exists(ss.video_path):
         st.video(ss.video_path)  # inline video preview
         with open(ss.video_path, "rb") as vf:
             st.download_button(
-                "Download Video (MP4)",
+                " Download Video (MP4)",
                 vf.read(),
                 file_name="hinglish_lecture.mp4",
                 mime="video/mp4",
@@ -1132,24 +963,17 @@ if ss.slides:
             s['bullet_points'] = [str(row.get("Point","")).strip() for row in edited_points if str(row.get("Point","")).strip()]
 
             s['hinglish_script'] = st.text_area(
-                "Script",
+                "Summary",
                 s.get('hinglish_script', ''),
                 key=f"hs_{i}",
                 height=140
             )
-            s['image_prompt'] = st.text_area(
-                "Image Prompt",
-                s.get('image_prompt',''),
-                key=f"ip_{i}",
-                height=100
-            )
+            
 
-            # Render current slide preview image (NO script/prompt text drawn on image)
             pal = COLOR_PALETTES[ss.palette_index if i==0 else (i % len(COLOR_PALETTES))]
             preview = generate_slide_image(s, pal, gemini_key=gemini_key, for_preview=True)
             st.image(preview, caption=f"Slide {i+1} preview (theme: {pal['name']})", use_container_width=True)
 
-            # Inline audio playback per slide
             if i < len(ss.audio) and ss.audio[i].get("path") and os.path.exists(ss.audio[i]["path"]):
                 with open(ss.audio[i]["path"], "rb") as af:
                     audio_bytes = af.read()
@@ -1158,11 +982,11 @@ if ss.slides:
     st.divider()
     col1, col2, col3 = st.columns(3)
     with col1:
-        if st.button("Rebuild Audio (after edits)", use_container_width=True):
+        if st.button(" Rebuild Audio (after edits)", use_container_width=True):
             ss.audio = build_audio_for_slides(ss.slides, voice_speed)
             st.success("Audio refreshed.")
     with col2:
-        if st.button("Rebuild Video", use_container_width=True, disabled=not FFMPEG_AVAILABLE):
+        if st.button("🎞️ Rebuild Video", use_container_width=True, disabled=not FFMPEG_AVAILABLE):
             if not FFMPEG_AVAILABLE:
                 st.warning("FFmpeg not available.")
             else:
@@ -1182,7 +1006,7 @@ if ss.slides:
 # 💬 AI Chatbot Section
 # =========================
 st.divider()
-st.subheader("AI Chatbot — Ask Doubts from Your Notes")
+st.subheader(" AI Chatbot — Ask Doubts from Your Notes")
 
 if not gemini_key:
     st.info("Please enter your Gemini API key in the sidebar.")
@@ -1205,9 +1029,9 @@ else:
     # Display last few Q&A pairs
     for chat in reversed(ss.chat_history[-10:]):  # show latest 10 messages
         with st.chat_message("user"):
-            st.markdown(f"*You:* {chat['q']}")
+            st.markdown(f"**You:** {chat['q']}")
         with st.chat_message("assistant"):
-            st.markdown(f"*AI:* {chat['a']}")
+            st.markdown(f"**AI:** {chat['a']}")
 
     # Clear chat history option
     if st.button("🧹 Clear Chat History"):
@@ -1226,11 +1050,11 @@ if "show_quiz" not in ss:
 # Show quiz if available and user clicked "Take Quiz"
 if ss.show_quiz:
     st.divider()
-    st.subheader("Practice Quiz — Test What You Learned")
+    st.subheader(" Practice Quiz — Test What You Learned")
 
     # Generate quiz button (if quiz not generated yet)
     if ss.slides:
-        if st.button("Generate Quiz from this PDF"):
+        if st.button(" Generate Quiz from this PDF"):
             with st.spinner("Generating quiz questions..."):
                 text_for_quiz = " ".join([s.get("hinglish_script", "") for s in ss.slides])
                 ss.quiz = generate_quiz_from_pdf(text_for_quiz, gemini_key)
@@ -1240,13 +1064,13 @@ if ss.show_quiz:
                 for i in range(len(ss.quiz or [])):
                     key = f"ans_{i}"
                     ss[key] = None
-            st.success(f"{len(ss.quiz)} questions generated!")
+            st.success(f"✅ {len(ss.quiz)} questions generated!")
 
     # If quiz exists, render questions (but DO NOT grade yet)
     if "quiz" in ss and ss.quiz:
-        st.write("### Take the Quiz")
+        st.write("###  Take the Quiz")
         for i, q in enumerate(ss.quiz):
-            st.markdown(f"*Q{i+1}. {q.get('question','')}*")
+            st.markdown(f"**Q{i+1}. {q.get('question','')}**")
             options = q.get("options", [])
             sel_key = f"ans_{i}"
             ss.setdefault(sel_key, None)
@@ -1260,7 +1084,7 @@ if ss.show_quiz:
             st.divider()
 
         # Submit button — only now do we grade
-        if st.button("Submit Answers"):
+        if st.button("✅ Submit Answers"):
             total = len(ss.quiz)
             score = 0
             for i, q in enumerate(ss.quiz):
@@ -1281,7 +1105,7 @@ if ss.show_quiz:
 
         # If already submitted, show feedback per question
         if ss.get("quiz_submitted", False):
-            st.write("### Quiz Feedback")
+            st.write("### ✅ Quiz Feedback")
             for i, q in enumerate(ss.quiz):
                 sel = ss.get(f"ans_{i}", None)
                 correct_letter = q.get("answer", "").strip()
@@ -1297,24 +1121,20 @@ if ss.show_quiz:
                     correct_opt = next((o for o in q.get("options", []) if o.strip().upper().startswith(correct_letter.upper())), None)
                     st.error(f"Q{i+1}: ❌ Your answer: {sel or 'No answer'} — Correct: {correct_opt or correct_letter}")
             st.divider()
-            if st.button("Retry Quiz"):
+            if st.button("🔁 Retry Quiz"):
                 ss.quiz_submitted = False
                 ss.quiz_score = None
                 for i in range(len(ss.quiz)):
                     ss[f"ans_{i}"] = None
                 st.experimental_rerun()
 
-
-
-
-
-                # =========================
+# =========================
 # 🧠 FLASHCARDS SECTION (REPLACE THIS ENTIRE BLOCK)
 # =========================
 import streamlit.components.v1 as components
 
 st.divider()
-st.subheader("Flashcards — Quick Revision")
+st.subheader(" Flashcards — Quick Revision")
 
 # Only show generate button if slides exist
 if ss.slides:
@@ -1345,7 +1165,7 @@ else:
         back = fc.get("back", "No back text")
 
         # Flip button (server-side): toggles a boolean in session_state
-        if st.button(f"Flip Card {i+1}", key=f"flip_btn_{i}", use_container_width=True):
+        if st.button(f" Flip Card {i+1}", key=f"flip_btn_{i}", use_container_width=True):
             ss.flashcard_flip[i] = not ss.flashcard_flip[i]
             st.rerun()
 
@@ -1383,6 +1203,4 @@ else:
         </div>
         """
 
-        # Render the HTML card. Height is adaptive but set a reasonable default.
-        # Using components.html prevents Streamlit from escaping the HTML.
         components.html(card_html, height=160 + min(len(content)//2, 240), scrolling=False)
